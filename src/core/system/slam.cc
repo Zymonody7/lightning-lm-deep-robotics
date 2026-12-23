@@ -14,9 +14,10 @@
 #include "utils/console.h"
 #include "wrapper/slam_recorder.h"
 
-#include <yaml-cpp/yaml.h>
+#include <atomic>
 #include <filesystem>
 #include <opencv2/opencv.hpp>
+#include <yaml-cpp/yaml.h>
 
 namespace lightning {
 
@@ -46,6 +47,29 @@ bool SlamSystem::Init(const std::string& yaml_path) {
         options.online_mode_ = options_.online_mode_;
         lc_ = std::make_shared<LoopClosing>(options);
         lc_->Init(yaml_path);
+        if (options_.online_mode_) {
+            auto backpressure_active = std::make_shared<std::atomic<bool>>(false);
+            lc_->SetBackpressureCB([this, backpressure_active]() {
+                const size_t qsize = sensor_queue_.QueueSize();
+                const size_t qbytes = sensor_queue_.QueueBytes();
+                constexpr size_t kHighMsgs = 40;
+                constexpr size_t kHighBytes = 12 * 1024 * 1024;
+                constexpr size_t kLowMsgs = 16;
+                constexpr size_t kLowBytes = 4 * 1024 * 1024;
+                if (backpressure_active->load(std::memory_order_relaxed)) {
+                    if (qsize <= kLowMsgs && qbytes <= kLowBytes) {
+                        backpressure_active->store(false, std::memory_order_relaxed);
+                        return false;
+                    }
+                    return true;
+                }
+                if (qsize > kHighMsgs || qbytes > kHighBytes) {
+                    backpressure_active->store(true, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            });
+        }
     }
 
     if (options_.with_visualization_) {

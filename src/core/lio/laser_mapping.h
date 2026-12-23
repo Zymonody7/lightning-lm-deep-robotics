@@ -181,6 +181,7 @@ class LaserMapping {
     bool enable_skip_lidar_ = true;  // 雷达是否需要跳帧
     int skip_lidar_num_ = 5;         // 每隔多少帧跳一个雷达
     int skip_lidar_cnt_ = 0;
+    int max_scan_points_ = 0;        // Dense-scan point budget (0=unlimited; auto 2400 on <=1 CPU)
 
     /// statistics and flags ///
     int scan_count_ = 0;

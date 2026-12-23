@@ -33,18 +33,18 @@ class LoopClosing {
         double max_range_ = 30.0;    // 候选帧的最大距离
         double ndt_score_th_ = 0.6;  // ndt位姿分值
 
-        /// 图优化权重
-        double motion_trans_noise_ = 0.1;               // 位移权重
-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
+        /// 图优化权重 (tight motion_rot_noise avoids shearing rectangular buildings on full so3::log)
+        double motion_trans_noise_ = 0.10;               // 位移权重
+        double motion_rot_noise_ = 0.20 * M_PI / 180.0;  // 旋转权重
 
-        double loop_trans_noise_ = 0.15;               // 位移权重
-        double loop_rot_noise_ = 1.5 * M_PI / 180.0;  // 旋转权重
+        double loop_trans_noise_ = 0.06;                // 位移权重
+        double loop_rot_noise_ = 0.40 * M_PI / 180.0;   // 旋转权重
 
         double rk_loop_th_ = 25.0;  // 6-DoF 回环卡方检验阈值
-        double gicp_max_corr_dist_ = 1.5;
+        double gicp_max_corr_dist_ = 1.2;
         double loop_min_overlap_ = 0.50;
-        double loop_max_rmse_ = 0.28;
-        double loop_max_corr_trans_ = 20.0;
+        double loop_max_rmse_ = 0.25;
+        double loop_max_corr_trans_ = 22.0;
         double loop_max_corr_rot_deg_ = 22.0;
         double loop_max_rel_dist_ = 25.0;
 
@@ -67,8 +67,14 @@ class LoopClosing {
     using LoopClosedCallback = std::function<void()>;
     void SetLoopClosedCB(LoopClosedCallback cb) { loop_cb_ = cb; }
 
+    /// Sensor-queue backpressure hook: returns true when front-end backlog is high.
+    using BackpressureCallback = std::function<bool()>;
+    void SetBackpressureCB(BackpressureCallback cb) { backpressure_cb_ = std::move(cb); }
+
    protected:
     void HandleKF(Keyframe::Ptr kf);
+
+    double ComputeGraphArcDistance(int id1, int id2) const;
 
     void DetectLoopCandidates();
 
@@ -99,9 +105,12 @@ class LoopClosing {
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
+    std::vector<double> odom_cum_arc_;
+    bool lc_priority_lowered_ = false;
 
     std::mutex graph_mtx_;
     LoopClosedCallback loop_cb_;
+    BackpressureCallback backpressure_cb_;
 };
 
 }  // namespace lightning

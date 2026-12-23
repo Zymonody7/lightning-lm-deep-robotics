@@ -9,6 +9,7 @@
 #include "ui/pangolin_window.h"
 #include "wrapper/ros_utils.h"
 #include "utils/console.h"
+#include "utils/cpu_affinity.h"
 #include "utils/pointcloud_utils.h"
 
 namespace lightning {
@@ -93,6 +94,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
         skip_lidar_num_ = yaml["fasterlio"]["skip_lidar_num"].as<int>();
         enable_skip_lidar_ = skip_lidar_num_ > 0;
+        const int default_max_pts = (AvailableCpuCount() <= 1) ? 2400 : 0;
+        max_scan_points_ = yaml["fasterlio"]["max_scan_points"].as<int>(default_max_pts);
 
     } catch (...) {
         LOG(ERROR) << "bad conversion";
@@ -269,6 +272,31 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         cur_pts = scan_down_body_->size();
     }
 
+    // Single-core dense-scan point budget (e.g., 6,000-10,800 outdoor frames on M20 Pro CPU 7)
+    if (max_scan_points_ > 0 && cur_pts > max_scan_points_) {
+        const float base_leaf = voxel_scan_.getLeafSize()[0];
+        CloudPtr coarse = VoxelGrid(scan_down_body_, std::max(0.75f, base_leaf * 1.5f));
+        if (static_cast<int>(coarse->size()) > max_scan_points_) {
+            coarse = VoxelGrid(coarse, std::max(1.0f, base_leaf * 2.0f));
+        }
+        if (static_cast<int>(coarse->size()) > max_scan_points_) {
+            CloudPtr capped(new PointCloudType());
+            capped->reserve(max_scan_points_);
+            const size_t n = coarse->size();
+            for (int k = 0; k < max_scan_points_; ++k) {
+                const size_t idx = (static_cast<size_t>(k) * n) / static_cast<size_t>(max_scan_points_);
+                capped->points.push_back(coarse->points[idx]);
+            }
+            capped->width = capped->size();
+            capped->height = 1;
+            capped->is_dense = false;
+            scan_down_body_ = capped;
+        } else {
+            scan_down_body_ = coarse;
+        }
+        cur_pts = static_cast<int>(scan_down_body_->size());
+    }
+
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
 
@@ -303,8 +331,12 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
         },
         "IEKF Solve and Update");
 
-    // update local map
-    Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    // update local map only when registration had valid geometric support
+    if (effect_feat_num_ >= 10) {
+        Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    } else {
+        LOG(WARNING) << "Skip incremental map update due to low effective features: " << effect_feat_num_;
+    }
 
     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " down " << cur_pts
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
@@ -598,7 +630,7 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
             Mat3f R_wl = (s.rot_ * s.offset_R_lidar_).matrix().cast<float>();
             Vec3f t_wl = (s.rot_ * s.offset_t_lidar_ + s.pos_).cast<float>();
 
-            std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
+            auto match_fn = [&](const size_t &i) {
                 PointType &point_body = scan_down_body_->points[i];
                 PointType &point_world = scan_down_world_->points[i];
 
@@ -632,7 +664,12 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                         point_selected_surf_[i] = false;
                     }
                 }
-            });
+            };
+            if (AvailableCpuCount() <= 1) {
+                std::for_each(index.begin(), index.end(), match_fn);
+            } else {
+                std::for_each(std::execution::par_unseq, index.begin(), index.end(), match_fn);
+            }
         },
         "    ObsModel (Lidar Match)");
 
@@ -669,7 +706,7 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
             const Vec3f off_t = s.offset_t_lidar_.cast<float>();
             const Mat3f Rt = s.rot_.matrix().transpose().cast<float>();
 
-            std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
+            auto jac_fn = [&](const size_t &i) {
                 Vec3f point_this_be = corr_pts_[i].head<3>();
                 Mat3f point_be_crossmat = math::SKEW_SYM_MATRIX(point_this_be);
                 Vec3f point_this = off_R * point_this_be + off_t;
@@ -711,7 +748,12 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                 obs.h_x_.block<1, 12>(i, 0) = obs.h_x_.block<1, 12>(i, 0).eval() * drho;
 
                 // obs.residual_(i) = res;
-            });
+            };
+            if (AvailableCpuCount() <= 1) {
+                std::for_each(index.begin(), index.end(), jac_fn);
+            } else {
+                std::for_each(std::execution::par_unseq, index.begin(), index.end(), jac_fn);
+            }
         },
         "    ObsModel (IEKF Build Jacobian)");
 

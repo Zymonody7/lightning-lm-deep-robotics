@@ -3,8 +3,15 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include "utils/cpu_affinity.h"
 #include <algorithm>
 #include <chrono>
+#include <limits>
+#include <queue>
+#include <utility>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -82,6 +89,12 @@ void LoopClosing::AddKF(Keyframe::Ptr kf) {
 
 void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     std::lock_guard<std::mutex> lock(graph_mtx_);
+    if (!lc_priority_lowered_ && options_.online_mode_ && AvailableCpuCount() <= 1) {
+#ifdef __linux__
+        setpriority(PRIO_PROCESS, 0, 10);
+#endif
+        lc_priority_lowered_ = true;
+    }
     if (kf == last_kf_) {
         return;
     }
@@ -93,8 +106,19 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     if (last_kf_) {
         const SE3 delta_lio = last_kf_->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
         cur_kf_->SetOptPose(last_kf_->GetOptPose() * delta_lio);
+        const double step_d = delta_lio.translation().norm();
+        odom_cum_arc_.push_back(odom_cum_arc_.back() + step_d);
     } else {
         cur_kf_->SetOptPose(cur_kf_->GetLIOPose());
+        odom_cum_arc_.push_back(0.0);
+    }
+
+    // Defer expensive loop registration/optimization while sensor input queue is backed up
+    const bool backpressured = (backpressure_cb_ && backpressure_cb_());
+    if (backpressured) {
+        candidates_.clear();
+        PoseOptimization();
+        return;
     }
 
     // 检测回环候选
@@ -109,6 +133,65 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 
     // 位姿图优化
     PoseOptimization();
+}
+
+double LoopClosing::ComputeGraphArcDistance(int id1, int id2) const {
+    const int n = static_cast<int>(odom_cum_arc_.size());
+    if (id1 < 0 || id2 < 0 || id1 >= n || id2 >= n) {
+        return 0.0;
+    }
+    if (id1 == id2) {
+        return 0.0;
+    }
+    const double fallback = std::abs(odom_cum_arc_[id2] - odom_cum_arc_[id1]);
+    if (edge_loops_.empty()) {
+        return fallback;
+    }
+
+    std::vector<std::vector<std::pair<int, double>>> adj(n);
+    for (int i = 0; i + 1 < n; ++i) {
+        const double w = std::max(0.0, odom_cum_arc_[i + 1] - odom_cum_arc_[i]);
+        adj[i].emplace_back(i + 1, w);
+        adj[i + 1].emplace_back(i, w);
+    }
+    for (const auto& e : edge_loops_) {
+        if (!e || e->Level() != 0) {
+            continue;
+        }
+        const int u = e->GetVertex(0)->GetId();
+        const int v = e->GetVertex(1)->GetId();
+        if (u < 0 || v < 0 || u >= n || v >= n || u == v) {
+            continue;
+        }
+        const double w = std::max(0.0, e->GetMeasurement().translation().norm());
+        adj[u].emplace_back(v, w);
+        adj[v].emplace_back(u, w);
+    }
+
+    const double kInf = std::numeric_limits<double>::infinity();
+    std::vector<double> dist(n, kInf);
+    using Node = std::pair<double, int>;
+    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pq;
+    dist[id1] = 0.0;
+    pq.emplace(0.0, id1);
+    while (!pq.empty()) {
+        const auto [d, u] = pq.top();
+        pq.pop();
+        if (d > dist[u]) {
+            continue;
+        }
+        if (u == id2) {
+            return d;
+        }
+        for (const auto& [v, w] : adj[u]) {
+            const double nd = d + w;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                pq.emplace(nd, v);
+            }
+        }
+    }
+    return fallback;
 }
 
 void LoopClosing::DetectLoopCandidates() {
@@ -142,6 +225,8 @@ void LoopClosing::DetectLoopCandidates() {
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     std::vector<int> selected_ids;
+    std::vector<double> selected_zs;
+    // Pick up to 2 candidates with Z-band diversity (keeps CPU load bounded on single-core)
     for (const auto& [dist, kf] : near_kfs) {
         const int kf_id = static_cast<int>(kf->GetID());
         bool too_close = false;
@@ -154,13 +239,37 @@ void LoopClosing::DetectLoopCandidates() {
         if (too_close) {
             continue;
         }
+        const double kz = kf->GetOptPose().translation().z();
+        if (selected_ids.size() == 1 && near_kfs.size() > 2 && std::abs(kz - selected_zs[0]) < 1.0) {
+            // Keep scanning first for a Z-diverse candidate; fallback added below if none
+            continue;
+        }
 
         LoopCandidate c(kf->GetID(), cur_kf_->GetID());
         c.Tij_ = kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
         candidates_.emplace_back(c);
         selected_ids.emplace_back(kf_id);
-        if (selected_ids.size() >= 3) {
+        selected_zs.emplace_back(kz);
+        if (selected_ids.size() >= 2) {
             break;
+        }
+    }
+    if (selected_ids.size() < 2) {
+        for (const auto& [dist, kf] : near_kfs) {
+            const int kf_id = static_cast<int>(kf->GetID());
+            bool dup = false;
+            for (int sid : selected_ids) {
+                if (std::abs(kf_id - sid) <= options_.min_id_interval_) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            LoopCandidate c(kf->GetID(), cur_kf_->GetID());
+            c.Tij_ = kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
+            candidates_.emplace_back(c);
+            selected_ids.emplace_back(kf_id);
+            if (selected_ids.size() >= 2) break;
         }
     }
 
@@ -201,14 +310,24 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     const int submap_idx_range = 12;
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
 
-    // Build history submap in kf1's local frame using OptPose, excluding recent frames near kf2
+    // Build history submap in kf1's local frame using OptPose, shifting forward near KF 0
+    // so return-to-origin closures retain full target submap coverage.
     const int max_hist_id = static_cast<int>(kf2->GetID()) - options_.closest_id_th_;
     auto build_hist_submap = [this, max_hist_id](int given_id) -> CloudPtr {
         CloudPtr submap(new PointCloudType);
         const SE3 Tw1_inv = all_keyframes_.at(given_id)->GetOptPose().inverse();
-        for (int idx = -submap_idx_range; idx <= submap_idx_range; ++idx) {
-            int id = idx + given_id;
-            if (id < 0 || id >= static_cast<int>(all_keyframes_.size()) || id > max_hist_id) {
+        int lo = given_id - submap_idx_range;
+        int hi = given_id + submap_idx_range;
+        if (lo < 0) {
+            hi = std::min(max_hist_id, hi - lo);
+            lo = 0;
+        }
+        if (hi > max_hist_id) {
+            lo = std::max(0, lo - (hi - max_hist_id));
+            hi = max_hist_id;
+        }
+        for (int id = lo; id <= hi; ++id) {
+            if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) {
                 continue;
             }
 
@@ -252,17 +371,23 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     const SE3 T12_init_se3 = kf1->GetOptPose().inverse() * kf2->GetOptPose();
     Mat4f T12 = T12_init_se3.matrix().cast<float>();
 
-    /// Coarse-to-fine NDT in kf1 local frame
+    /// Coarse-to-fine NDT in kf1 local frame (skip widest scale when initial distance is small)
+    const double init_xy = T12_init_se3.translation().head<2>().norm();
     CloudPtr output(new PointCloudType);
-    std::vector<double> res{10.0, 5.0, 2.0, 1.0};
+    std::vector<double> res;
+    if (init_xy >= 4.0) {
+        res = {10.0, 5.0, 2.0, 1.0};
+    } else {
+        res = {5.0, 2.0, 1.0};
+    }
     for (double r : res) {
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
         ndt.setStepSize(0.8);
-        ndt.setMaximumIterations(40);
+        ndt.setMaximumIterations(25);
         ndt.setResolution(r);
 
-        const float voxel = std::min(static_cast<float>(r * 0.2), 0.8f);
+        const float voxel = std::min(static_cast<float>(r * 0.25), 0.8f);
         CloudPtr rough_map1 = VoxelGrid(submap_kf1, voxel);
         CloudPtr rough_map2 = VoxelGrid(submap_kf2, voxel);
         if (rough_map1->size() < 20 || rough_map2->size() < 20) {
@@ -280,13 +405,13 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
-    // Fine 6-DoF refinement with GICP
-    CloudPtr fine_tgt = VoxelGrid(submap_kf1, 0.25f);
-    CloudPtr fine_src = VoxelGrid(submap_kf2, 0.25f);
+    // Fine 6-DoF refinement with bounded GICP
+    CloudPtr fine_tgt = VoxelGrid(submap_kf1, 0.35f);
+    CloudPtr fine_src = VoxelGrid(submap_kf2, 0.35f);
     if (fine_tgt->size() >= 30 && fine_src->size() >= 30) {
         pcl::GeneralizedIterativeClosestPoint<PointType, PointType> gicp;
         gicp.setMaxCorrespondenceDistance(options_.gicp_max_corr_dist_);
-        gicp.setMaximumIterations(40);
+        gicp.setMaximumIterations(25);
         gicp.setTransformationEpsilon(1e-4);
         gicp.setEuclideanFitnessEpsilon(1e-4);
         gicp.setInputTarget(fine_tgt);
@@ -322,17 +447,23 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
+    // Arc-length-scaled sanity bounds reject false short-arc loops (e.g. 9m/8deg jump over 60m)
+    const double arc_len = ComputeGraphArcDistance(c.idx1_, c.idx2_);
+    const double max_corr_t = std::min(options_.loop_max_corr_trans_, std::max(3.0, 0.06 * arc_len));
+    const double max_corr_r = std::min(options_.loop_max_corr_rot_deg_, std::max(3.0, 0.05 * arc_len));
     SE3 corr = T12_init_se3.inverse() * T12_final;
     const double corr_t = corr.translation().norm();
     const double corr_r = corr.so3().log().norm() * 180.0 / M_PI;
-    if (corr_t > options_.loop_max_corr_trans_ || corr_r > options_.loop_max_corr_rot_deg_) {
-        LOG(INFO) << "reject loop (" << c.idx1_ << "," << c.idx2_ << ") excessive correction d_rel=" << d_rel
-                  << " corr_t=" << corr_t << " corr_r=" << corr_r;
+    if (corr_t > max_corr_t || corr_r > max_corr_r) {
+        LOG(INFO) << "reject loop (" << c.idx1_ << "," << c.idx2_ << ") excessive correction arc=" << arc_len
+                  << " d_rel=" << d_rel << " corr_t=" << corr_t << "/" << max_corr_t
+                  << " corr_r=" << corr_r << "/" << max_corr_r;
         c.ndt_score_ = 0;
         return;
     }
 
-    // Geometric support check: overlap ratio & inlier RMSE
+    // Geometric support check: stricter overlap & RMSE for short arcs
+    const double req_overlap = (arc_len < 150.0) ? std::max(options_.loop_min_overlap_, 0.62) : options_.loop_min_overlap_;
     double overlap = 0.0;
     double rmse = 0.0;
     if (fine_tgt->size() >= 30 && fine_src->size() >= 30) {
@@ -354,8 +485,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
         overlap = static_cast<double>(inliers) / static_cast<double>(aligned_src->size());
         rmse = inliers > 0 ? std::sqrt(sum_d2 / inliers) : 1e9;
-        if (overlap < options_.loop_min_overlap_ || rmse > options_.loop_max_rmse_) {
-            LOG(INFO) << "reject loop (" << c.idx1_ << "," << c.idx2_ << ") overlap=" << overlap << " rmse=" << rmse;
+        if (overlap < req_overlap || rmse > options_.loop_max_rmse_) {
+            LOG(INFO) << "reject loop (" << c.idx1_ << "," << c.idx2_ << ") overlap=" << overlap << "/" << req_overlap
+                      << " rmse=" << rmse;
             c.ndt_score_ = 0;
             return;
         }
@@ -426,14 +558,8 @@ void LoopClosing::PoseOptimization() {
         return;
     }
 
-    // Skip open-chain optimization before any loops exist; OptPose is already propagated cleanly.
-    if (edge_loops_.empty() && candidates_.empty()) {
-        all_keyframes_[v->GetId()]->SetOptPose(v->Estimate());
-        return;
-    }
-
-    // Odometry-only vertices already start at the relative-pose solution.
-    if (!options_.optimize_on_every_keyframe_ && candidates_.empty()) {
+    // Only run full pose-graph solve when new loop candidates arrived (avoids redundant per-KF CPU spikes).
+    if (candidates_.empty()) {
         all_keyframes_[v->GetId()]->SetOptPose(v->Estimate());
         return;
     }

@@ -202,7 +202,11 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     /*** Initialize IMU pose ***/
     auto imu_state = kf_state.GetX();
     imu_pose_.clear();
-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+    const double init_offs = (last_lidar_end_time_ > 0.0 && last_lidar_end_time_ < pcl_beg_time)
+                                 ? (last_lidar_end_time_ - pcl_beg_time)
+                                 : 0.0;
+    imu_pose_.emplace_back(std::max(-0.5, init_offs), acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_,
+                           imu_state.rot_.matrix());
 
     /*** forward propagation at each imu_ point ***/
     Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
@@ -235,9 +239,25 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         gyro = angvel_avr;
 
         if (dt > 0.1) {
-            LOG(ERROR) << "get abnormal dt: " << dt;
-            kf_state.SetTime(it_imu->timestamp);
-            break;
+            LOG(WARNING) << "get abnormal dt: " << dt;
+            auto st = kf_state.GetX();
+            auto cov = kf_state.GetP();
+            // Prevent wild inertial runaway during IMU/sensor dropouts
+            if (dt > 0.5) {
+                st.vel_ *= std::exp(-dt * 2.0);
+                angvel_last_.setZero();
+                acc_s_last_.setZero();
+            } else {
+                st.vel_ *= std::exp(-dt * 0.5);
+            }
+            const double cov_dt = std::min(dt, 2.0);
+            cov.block<3, 3>(0, 0).diagonal().array() += 0.25 * cov_dt;
+            cov.block<3, 3>(3, 3).diagonal().array() += 0.02 * cov_dt;
+            cov.block<3, 3>(12, 12).diagonal().array() += 0.50 * cov_dt;
+            st.timestamp_ = tail.timestamp;
+            kf_state.ChangeX(st);
+            kf_state.ChangeP(cov);
+            continue;
         }
 
         Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
